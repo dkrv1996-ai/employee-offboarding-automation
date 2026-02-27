@@ -1,0 +1,185 @@
+name: Offboarding Router
+
+on:
+  repository_dispatch:
+    types:
+      - offboarding.created
+      - offboarding.approve
+      - offboarding.reject
+      - offboarding.approved
+      - offboarding.rejected
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  OWNER: ${{ github.repository_owner }}
+  REPO: ${{ github.event.repository.name }}
+  APPROVAL_BASE_URL: ${{ secrets.APPROVAL_BASE_URL }} # https://<func>.azurewebsites.net/api/offboarding/approve
+  APPROVAL_SIGNING_SECRET: ${{ secrets.APPROVAL_SIGNING_SECRET }}
+  GRAPH_TENANT_ID: ${{ secrets.GRAPH_TENANT_ID }}
+  GRAPH_CLIENT_ID: ${{ secrets.GRAPH_CLIENT_ID }}
+  GRAPH_CLIENT_SECRET: ${{ secrets.GRAPH_CLIENT_SECRET }}
+  MAIL_SENDER: ${{ secrets.MAIL_SENDER }} # e.g. it-workflow@yourcompany.com
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read payload
+        id: p
+        run: |
+          echo "ISSUE=${{ github.event.client_payload.issue_number }}" >> $GITHUB_OUTPUT
+          echo "STAGE=${{ github.event.client_payload.stage }}" >> $GITHUB_OUTPUT
+
+      - name: Get issue
+        id: issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number(process.env.ISSUE || core.getInput('ISSUE'));
+            const { data: issue } = await github.rest.issues.get({
+              owner: process.env.OWNER,
+              repo: process.env.REPO,
+              issue_number
+            });
+            core.setOutput('title', issue.title);
+            core.setOutput('body', issue.body);
+            core.setOutput('labels', issue.labels.map(l => l.name).join(','));
+            core.setOutput('number', issue.number);
+          result-encoding: string
+          env:
+            ISSUE: ${{ steps.p.outputs.ISSUE }}
+
+      - name: Compute next step on approve/reject
+        id: flow
+        run: |
+          STAGE="${{ steps.p.outputs.STAGE }}"
+          ACTION="${{ github.event.action || github.event.action_name || github.event.action_type }}"
+          # Fallback to event type suffix
+          TYPE="${{ github.event.action || github.event.action_name || github.event.action_type || github.event.action || '' }}"
+          EV="${{ github.event.action || github.event.client_payload.action || github.event.action || '' }}"
+          # Map transitions on approve
+          case "$STAGE" in
+            manager) NEXT="status: Pending Finance Approval" ;;
+            finance) NEXT="status: Pending IT Approval" ;;
+            it)      NEXT="status: Pending Admin Approval" ;;
+            admin)   NEXT="status: Pending Final HR Approval" ;;
+            hr-final)NEXT="status: Completed" ;;
+            *)       NEXT="" ;;
+          esac
+          echo "NEXT=$NEXT" >> $GITHUB_OUTPUT
+
+      - name: Update issue on approve
+        if: github.event.action == 'approved' || endsWith(github.event.action, 'approved')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number(process.env.ISSUE);
+            const labels = (await github.rest.issues.listLabelsOnIssue({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number
+            })).data.map(l => l.name);
+            // Remove existing status:* labels; add NEXT
+            const filtered = labels.filter(l => !l.startsWith('status: '));
+            filtered.push(process.env.NEXT);
+            await github.rest.issues.update({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number,
+              labels: filtered
+            });
+            await github.rest.issues.createComment({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number,
+              body: `✅ Approved at **${process.env.STAGE}**. Moving to **${process.env.NEXT}**.`
+            });
+          env:
+            ISSUE: ${{ steps.p.outputs.ISSUE }}
+            NEXT: ${{ steps.flow.outputs.NEXT }}
+            STAGE: ${{ steps.p.outputs.STAGE }}
+
+      - name: Update issue on reject
+        if: github.event.action == 'rejected' || endsWith(github.event.action, 'rejected')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number(process.env.ISSUE);
+            const labels = (await github.rest.issues.listLabelsOnIssue({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number
+            })).data.map(l => l.name);
+            const filtered = labels.filter(l => !l.startsWith('status: '));
+            filtered.push('status: Rejected');
+            await github.rest.issues.update({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number,
+              labels: filtered
+            });
+            await github.rest.issues.createComment({
+              owner: process.env.OWNER, repo: process.env.REPO, issue_number,
+              body: `❌ Rejected at **${process.env.STAGE}**.`
+            });
+          env:
+            ISSUE: ${{ steps.p.outputs.ISSUE }}
+            STAGE: ${{ steps.p.outputs.STAGE }}
+
+      # === Send email for current stage ===
+      - name: Build approval links
+        id: links
+        run: |
+          # Sign a stable token = HMAC_SHA256(issue|stage)
+          node -e "const c=require('crypto'); const s=process.env.APPROVAL_SIGNING_SECRET; const p='${{ steps.p.outputs.ISSUE }}|${{ steps.p.outputs.STAGE }}'; const t=c.createHmac('sha256',s).update(p).digest('hex'); console.log('token='+t)" >> $GITHUB_OUTPUT
+
+      - name: Compose email JSON
+        id: mail
+        run: |
+          ISSUE=${{ steps.p.outputs.ISSUE }}
+          STAGE=${{ steps.p.outputs.STAGE }}
+          TOKEN=${{ steps.links.outputs.token }}
+          BASE="${{ env.APPROVAL_BASE_URL }}"
+          APPROVE="${BASE}?id=${ISSUE}&stage=${STAGE}&action=approve&t=${TOKEN}"
+          REJECT="${BASE}?id=${ISSUE}&stage=${STAGE}&action=reject&t=${TOKEN}"
+
+          # Resolve recipients per stage (replace with your DLs)
+          case "$STAGE" in
+            manager) RECIP="${{ github.event.client_payload.line_manager || '' }}" ;;
+            finance) RECIP="finance@yourcompany.com" ;;
+            it)      RECIP="it@yourcompany.com" ;;
+            admin)   RECIP="admin@yourcompany.com" ;;
+            hr-final)RECIP="hr@yourcompany.com" ;;
+          esac
+
+          # Fallback if payload didn’t include LM email; you can parse from issue body in a real build
+          if [ -z "$RECIP" ]; then RECIP="hr@yourcompany.com"; fi
+
+          cat > mail.json <<EOF
+          {
+            "message": {
+              "subject": "[Offboarding Approval] #${ISSUE} - ${STAGE}",
+              "body": {
+                "contentType": "HTML",
+                "content": "<p>You have an offboarding approval for ticket #${ISSUE} (${STAGE}).</p>
+                  <p><a href='${APPROVE}' style='padding:10px 14px;background:#22c55e;color:#fff;border-radius:6px;text-decoration:none'>Approve</a>
+                     &nbsp; <a href='${REJECT}' style='padding:10px 14px;background:#ef4444;color:#fff;border-radius:6px;text-decoration:none'>Reject</a></p>
+                  <p>Open ticket: https://github.com/${{ env.OWNER }}/${{ env.REPO }}/issues/${ISSUE}</p>"
+              },
+              "toRecipients": [ { "emailAddress": { "address": "${RECIP}" } } ]
+            },
+            "saveToSentItems": "true"
+          }
+          EOF
+        shell: bash
+
+      - name: Send mail via Microsoft Graph
+        run: |
+          # Get OAuth2 token
+          TOKEN=$(curl -s -X POST -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "client_id=${GRAPH_CLIENT_ID}&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default&client_secret=${GRAPH_CLIENT_SECRET}&grant_type=client_credentials" \
+            https://login.microsoftonline.com/${GRAPH_TENANT_ID}/oauth2/v2.0/token | jq -r '.access_token')
+
+          # Send mail
+          curl -s -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @mail.json \
+            "https://graph.microsoft.com/v1.0/users/${MAIL_SENDER}/sendMail" \
+            | cat
